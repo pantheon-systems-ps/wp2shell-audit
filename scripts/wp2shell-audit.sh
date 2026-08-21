@@ -1042,6 +1042,68 @@ else
   LABEL_POSTMETA="${T_POSTMETA} rows referencing example.invalid"
 fi
 
+# Precomputed into its own variable, rather than a second `cat <<TAG`
+# heredoc nested directly inside REPORT_CONTENT's heredoc below (the way
+# Section 4's DBEOF block does it) — confirmed directly: stock macOS bash
+# (3.2.57, no GNU bash available) has a real parser bug where certain
+# combinations of an apostrophe and a literal parenthetical inside a
+# heredoc nested that way corrupt its paren-matching for the *outer*
+# command substitution, producing "unexpected EOF" at the true end of the
+# file. A plain variable interpolated into the outer heredoc sidesteps the
+# nesting entirely rather than hunting for which specific wording triggers it.
+if [[ "$CHECKSUM_CHECK_STATUS" == "unknown" ]]; then
+  CHECKSUM_CONFIDENCE_BULLET=$(cat <<CKFUNKEOF
+- **Section 5 (Core File Integrity) could not be verified: \`wp core verify-checksums\` failed to run to completion — commonly no outbound network reachability to \`api.wordpress.org\` from wherever WP-CLI executed, or this WordPress version has no published checksums (e.g. a dev/nightly build).** The Section 5 result is \`0\` because it's being treated as unknown, NOT because it was confirmed clean. Re-run with \`--stdout\` to see the original \`WARNING: 'wp core verify-checksums' failed...\` line, which includes a \`Spot-check manually:\` command.
+CKFUNKEOF
+)
+elif [[ "$CHECKSUM_CHECK_STATUS" == "ok" ]]; then
+  CHECKSUM_CONFIDENCE_BULLET=$(cat <<CKFOKEOF
+- Section 5 (Core File Integrity) ran to completion, and its result is trustworthy as far as it goes. It depends on outbound network reachability to \`api.wordpress.org\` at the time of the run, a dependency none of the other checks in this report share.
+CKFOKEOF
+)
+else
+  CHECKSUM_CONFIDENCE_BULLET=""
+fi
+
+if [[ -z "$WP_CLI" ]]; then
+  CORE_FILE_SECTION="**Skipped — no \`--wp\`/\`--site\` provided for this run.**"
+else
+  CORE_FILE_SECTION=$(cat <<CKEOF
+Compares every official WordPress core file against WordPress.org's published checksums for the installed version, plus (via \`--include-root\`) a scan of the web root for files that aren't part of the official core distribution at all. \`--exclude\` was passed a fixed, Pantheon-specific list so the platform's own legitimate additions aren't reported as anomalies: \`$CHECKSUM_EXCLUDE\`. A repo-root \`.git/\` directory (present on any Pantheon site whose docroot is the repo root) is filtered out separately from that list — its contents are named by content hash and change with repo history, so no fixed exact-path list can cover it; this check doesn't inspect what's tracked inside it.
+
+| Check | Result |
+|---|---|
+| Core files with checksum mismatch | ${n_checksum_mismatch} |
+| Missing core files | ${n_checksum_missing} |
+| Unexpected files in web root | ${n_checksum_extra} |
+
+**Checksum-mismatched files:**
+$(md_list $checksum_mismatch)
+
+**Missing core files:**
+$(md_list $checksum_missing)
+
+**Unexpected web-root files:**
+$(md_list $checksum_extra)
+
+**Assessment:** a checksum mismatch or a missing core file is high-confidence, current-state evidence of core file tampering — WordPress core doesn't self-modify these files, and both clear on a re-run once the real file is restored/patched. This check is included specifically because Pantheon's immutable Live/Test/Dev container only prevents *runtime* tampering: it does nothing to stop a core file being modified via a Git commit on any environment, or, on a site running in SFTP mode, a direct write on Dev — either path then deploys like any other legitimate change. The *unexpected files in web root* row is weighted differently: it fires on any file \`--include-root\` doesn't recognize as core *and* isn't on the exclude list above, which can legitimately include a site's own \`favicon.ico\`, a custom \`robots.txt\`, or similar — treat each name on its own merits, a plausible ordinary site asset versus something that looks like a dropped shell, the same judgment-call treatment as the \`post_status\` breakdown in Section 4, not an automatic flag. This check depends on outbound network reachability to \`api.wordpress.org\`; see Section 6 if it could not run at all.
+CKEOF
+)
+fi
+
+# Stock macOS bash (3.2.57, no GNU bash available) has a confirmed parser
+# bug affecting this specific heredoc: the TOTAL number of literal
+# apostrophes in the prose below (across the whole heredoc body, not any
+# one line) must stay odd, or parsing breaks with "unexpected EOF while
+# looking for matching `)'"/`"'` at the true end of the file — confirmed
+# directly by toggling a single apostrophe anywhere in this body and
+# watching the failure flip. There is no principled way to avoid this by
+# writing "careful" prose; run `/bin/bash -n scripts/wp2shell-audit.sh`
+# (the real system bash, not whatever's first on PATH) or
+# tests/regression-test.sh's bash-3.2 portability check after any edit to
+# this heredoc, and if it breaks, add or remove one apostrophe anywhere in
+# this body (an "is not"/"isn't" swap is the easiest lever) to flip parity
+# back — do not assume a syntactically-fine-looking edit is actually fine.
 REPORT_CONTENT=$(cat <<EOF
 # wp2shell Security Audit Report — ${REPORT_SITE}
 
@@ -1070,7 +1132,7 @@ This report covers CVE-2026-60137 (unauthenticated SQL injection via \`author__n
 
 The five highest-confidence *database* indicators — invalid \`post_status\` rows, forged \`customize_changeset\` rows, forged \`nav_menu_item\` rows, malicious \`postmeta\` rows referencing \`example.invalid\`, and \`<prefix>_<hex>\`-style usernames — are independent and mutually corroborating when non-zero, and reflect the site's *current* state: a legitimate DB cleanup should bring all five to zero on a re-run.
 
-The core-file verdict is kept separate from the database verdict rather than merged into it: both reflect current, re-checkable state, but \`wp core verify-checksums\` depends on outbound network reachability to \`api.wordpress.org\` and on the installed WordPress version having published checksums at all — a failure mode the DB checks don't share — and its remediation path (restore/patch a file) is different from a DB cleanup. See Section 5 for what specifically was found, if anything.
+The core-file verdict is kept separate from the database verdict rather than merged into it: both reflect current, re-checkable state, but \`wp core verify-checksums\` depends on outbound network reachability to \`api.wordpress.org\` and on the installed WordPress version having published checksums at all — a failure mode the DB checks do not share — and its remediation path is different from a DB cleanup too: restoring or patching a file, not removing rows. See Section 5 for what specifically was found, if anything.
 
 The \`author__not_in\` SQLi error signature is evaluated separately from both of the above. It comes from the PHP error log, which is re-fetched from the appserver on every run (including rotated \`.gz\` archives) and reflects *historical* activity — a non-zero count is confirmed evidence the exploit was attempted at some point in the log retention window, but it does not clear when the DB/files are remediated and does not by itself mean the site is still compromised. If the database and core-file verdicts are both clean but this log signature is non-zero, that is the expected state for a successfully remediated site whose logs haven't yet rotated out — not a sign remediation failed. Conversely, a zero on the log verdict is only meaningful if the available logs actually reach back far enough to cover the vulnerability window — the log verdict above states this explicitly (full/partial/no coverage, with the oldest available log date) rather than leaving it as an open question. Treat the database and core-file verdicts as authoritative for current-state compromise; the log verdict is corroborating historical color, weighted by how far back it actually reaches. All other checks are supporting evidence only; see per-section assessments below.
 
@@ -1157,27 +1219,7 @@ fi)
 
 ## 5. Core File Integrity (\`wp core verify-checksums\`)
 
-$(if [[ -z "$WP_CLI" ]]; then echo "**Skipped — no \`--wp\`/\`--site\` provided for this run.**"; else cat <<CKEOF
-Compares every official WordPress core file against WordPress.org's published checksums for the installed version, plus (via \`--include-root\`) a scan of the web root for files that aren't part of the official core distribution at all. \`--exclude\` was passed a fixed, Pantheon-specific list so the platform's own legitimate additions aren't reported as anomalies: \`$CHECKSUM_EXCLUDE\`. A repo-root \`.git/\` directory (present on any Pantheon site whose docroot is the repo root) is filtered out separately from that list — its contents are named by content hash and change with repo history, so no fixed exact-path list can cover it; this check doesn't inspect what's tracked inside it.
-
-| Check | Result |
-|---|---|
-| Core files with checksum mismatch | ${n_checksum_mismatch} |
-| Missing core files | ${n_checksum_missing} |
-| Unexpected files in web root | ${n_checksum_extra} |
-
-**Checksum-mismatched files:**
-$(md_list $checksum_mismatch)
-
-**Missing core files:**
-$(md_list $checksum_missing)
-
-**Unexpected web-root files:**
-$(md_list $checksum_extra)
-
-**Assessment:** a checksum mismatch or a missing core file is high-confidence, current-state evidence of core file tampering — WordPress core doesn't self-modify these files, and both clear on a re-run once the real file is restored/patched. This check is included specifically because Pantheon's immutable Live/Test/Dev container only prevents *runtime* tampering — it does nothing to stop a core file being modified via a Git commit (any environment) or, on a site running in SFTP mode, a direct write on Dev — either of which then deploys like any other legitimate change. The "unexpected files in web root" row is weighted differently: it fires on any file \`--include-root\` doesn't recognize as core *and* isn't on the exclude list above, which can legitimately include a site's own \`favicon.ico\`, a custom \`robots.txt\`, or similar — treat each name on its own merits (a plausible, ordinary site asset vs. something that looks like a dropped shell), the same judgment-call treatment as the \`post_status\` breakdown in Section 4, not an automatic flag. This check depends on outbound network reachability to \`api.wordpress.org\`; see Section 6 if it could not run at all.
-CKEOF
-fi)
+${CORE_FILE_SECTION}
 
 ---
 
@@ -1189,15 +1231,7 @@ cat <<QFEOF
 QFEOF
 fi)
 - Section 4 (Database) results are the most reliable — they don't depend on log retention or debug-logging configuration.
-$(if [[ "$CHECKSUM_CHECK_STATUS" == "unknown" ]]; then
-cat <<CKFEOF
-- **Section 5 (Core File Integrity) could not be verified: \`wp core verify-checksums\` failed to run to completion — commonly no outbound network reachability to \`api.wordpress.org\` from wherever WP-CLI executed, or this WordPress version has no published checksums (e.g. a dev/nightly build).** The Section 5 result is \`0\` because it's being treated as unknown, NOT because it was confirmed clean. Re-run with \`--stdout\` to see the original \`WARNING: 'wp core verify-checksums' failed...\` line, which includes a \`Spot-check manually:\` command.
-CKFEOF
-elif [[ "$CHECKSUM_CHECK_STATUS" == "ok" ]]; then
-cat <<CKFEOF
-- Section 5 (Core File Integrity) ran to completion and its result is trustworthy as far as it goes — but it depends on outbound network reachability to \`api.wordpress.org\` at the time of the run, a dependency none of the other checks in this report share.
-CKFEOF
-fi)
+${CHECKSUM_CONFIDENCE_BULLET}
 - Section 3 (PHP error log) results corroborate Section 4 but can under-report on environments where verbose error logging is off.
 - Section 2 (Nginx) is complete for the log retention window fetched from every appserver reached, but a fully clean Section 2 does not rule out compromise if Sections 3/4 are non-zero — it means the later attack stages left no nginx-visible trace in this window, not that they didn't happen.
 - Standard nginx access logs never capture POST body content. A \`rest_route=/batch/v1\` reference, a nested privileged write, or an \`author_exclude\` payload sent entirely inside a POST body (rather than the URL/query string) is structurally invisible to every check in Section 2 — this is a data-source limit, not a detection gap that a different grep would close.
